@@ -1,5 +1,5 @@
 ########################################################################
-# Media / homelab stack
+# Media / homelab stack (NO VPN)
 #
 # HARDLINK LAYOUT
 # ----------------
@@ -30,6 +30,13 @@
 # on CONFIG_ROOT, which defaults to the system disk — see .env.example.
 # If you'd rather keep configs on /hdd too, just point CONFIG_ROOT there
 # instead.
+#
+# NOTE ON VPN: this variant has NO Gluetun/VPN container. qBittorrent
+# and slskd connect to the internet directly through the Docker bridge
+# network, same as every other service here. Your torrent/Soulseek
+# traffic (and your real IP) is visible to peers and to your ISP. If
+# you want that traffic tunneled, use the VPN version of this compose
+# file instead.
 ########################################################################
 
 networks:
@@ -42,42 +49,11 @@ volumes:
 services:
 
   # ------------------------------------------------------------------
-  # VPN gateway - qBittorrent and slskd route ALL traffic through this
+  # Download clients - now on the regular bridge network, no VPN
   # ------------------------------------------------------------------
-  gluetun:
-    image: qmcgaw/gluetun:latest
-    container_name: gluetun
-    cap_add:
-      - NET_ADMIN
-    devices:
-      - /dev/net/tun:/dev/net/tun
-    environment:
-      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER:-custom}   # e.g. mullvad, protonvpn, nordvpn, custom
-      - VPN_TYPE=${VPN_TYPE:-wireguard}
-      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
-      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
-      - SERVER_COUNTRIES=${VPN_COUNTRIES:-Netherlands}
-      - TZ=${TZ:-Etc/UTC}
-      # Firewall auto-opens these for containers using network_mode: service:gluetun
-      - FIREWALL_OUTBOUND_SUBNETS=${LOCAL_SUBNET:-192.168.1.0/24}
-    ports:
-      - "8080:8080"        # qBittorrent WebUI
-      - "6881:6881"        # qBittorrent torrent port (TCP)
-      - "6881:6881/udp"    # qBittorrent torrent port (UDP)
-      - "5030:5030"        # slskd web UI
-      - "5031:5031"        # slskd Soulseek listen port
-    volumes:
-      - ${CONFIG_ROOT}/gluetun:/gluetun
-    restart: unless-stopped
-    networks:
-      - media_network
-
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:latest
     container_name: qbittorrent
-    network_mode: "service:gluetun"
-    depends_on:
-      - gluetun
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -86,14 +62,17 @@ services:
     volumes:
       - ${CONFIG_ROOT}/qbittorrent:/config
       - ${DATA_ROOT}:/data
+    ports:
+      - "8080:8080"        # qBittorrent WebUI
+      - "6881:6881"        # qBittorrent torrent port (TCP)
+      - "6881:6881/udp"    # qBittorrent torrent port (UDP)
     restart: unless-stopped
+    networks:
+      - media_network
 
   slskd:
     image: slskd/slskd:latest
     container_name: slskd
-    network_mode: "service:gluetun"
-    depends_on:
-      - gluetun
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -105,7 +84,12 @@ services:
       - ${CONFIG_ROOT}/slskd:/app
       - ${DATA_ROOT}/torrents/music:/data/downloads
       - ${DATA_ROOT}/torrents/incomplete:/data/incomplete
+    ports:
+      - "5030:5030"        # slskd web UI
+      - "5031:5031"        # slskd Soulseek listen port
     restart: unless-stopped
+    networks:
+      - media_network
 
   # ------------------------------------------------------------------
   # Indexers / *arr apps
