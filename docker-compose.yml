@@ -1,0 +1,346 @@
+########################################################################
+# Media / homelab stack
+#
+# HARDLINK LAYOUT
+# ----------------
+# Sonarr, Radarr, Lidarr, Bazarr, qBittorrent, slskd and Jellyfin all
+# mount the SAME top-level folder (${DATA_ROOT}) to the SAME internal
+# path (/data) in every container. That is what makes hardlinking
+# possible: the download client and the *arr apps see identical paths,
+# so "import" is an atomic hardlink instead of a copy.
+#
+# In this setup DATA_ROOT=/hdd — your hard drive, mounted at the root
+# as /hdd. ALL bulk data (torrents, movies, tv, music, and the
+# subtitles Bazarr saves alongside each video) lives there:
+#
+# /hdd/
+#   torrents/
+#     movies/
+#     tv/
+#     music/
+#     incomplete/          <- qBittorrent's incomplete-downloads dir
+#   media/
+#     movies/               <- Radarr root folder, subtitles land here too
+#     tv/                   <- Sonarr root folder, subtitles land here too
+#     music/                <- Lidarr root folder
+#
+# Keep torrents/ and media/ on the SAME filesystem/mount — hardlinks
+# cannot cross filesystems, and both live under /hdd here so that's
+# satisfied automatically. App configs (small, latency-sensitive) stay
+# on CONFIG_ROOT, which defaults to the system disk — see .env.example.
+# If you'd rather keep configs on /hdd too, just point CONFIG_ROOT there
+# instead.
+########################################################################
+
+networks:
+  media_network:
+    driver: bridge
+
+volumes:
+  portainer_data:
+
+services:
+
+  # ------------------------------------------------------------------
+  # VPN gateway - qBittorrent and slskd route ALL traffic through this
+  # ------------------------------------------------------------------
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: gluetun
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      - VPN_SERVICE_PROVIDER=${VPN_SERVICE_PROVIDER:-custom}   # e.g. mullvad, protonvpn, nordvpn, custom
+      - VPN_TYPE=${VPN_TYPE:-wireguard}
+      - WIREGUARD_PRIVATE_KEY=${WIREGUARD_PRIVATE_KEY}
+      - WIREGUARD_ADDRESSES=${WIREGUARD_ADDRESSES}
+      - SERVER_COUNTRIES=${VPN_COUNTRIES:-Netherlands}
+      - TZ=${TZ:-Etc/UTC}
+      # Firewall auto-opens these for containers using network_mode: service:gluetun
+      - FIREWALL_OUTBOUND_SUBNETS=${LOCAL_SUBNET:-192.168.1.0/24}
+    ports:
+      - "8080:8080"        # qBittorrent WebUI
+      - "6881:6881"        # qBittorrent torrent port (TCP)
+      - "6881:6881/udp"    # qBittorrent torrent port (UDP)
+      - "5030:5030"        # slskd web UI
+      - "5031:5031"        # slskd Soulseek listen port
+    volumes:
+      - ${CONFIG_ROOT}/gluetun:/gluetun
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    network_mode: "service:gluetun"
+    depends_on:
+      - gluetun
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+      - WEBUI_PORT=8080
+    volumes:
+      - ${CONFIG_ROOT}/qbittorrent:/config
+      - ${DATA_ROOT}:/data
+    restart: unless-stopped
+
+  slskd:
+    image: slskd/slskd:latest
+    container_name: slskd
+    network_mode: "service:gluetun"
+    depends_on:
+      - gluetun
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+      - SLSKD_REMOTE_CONFIGURATION=true
+      - SLSKD_SLSK_USERNAME=${SOULSEEK_USERNAME}
+      - SLSKD_SLSK_PASSWORD=${SOULSEEK_PASSWORD}
+    volumes:
+      - ${CONFIG_ROOT}/slskd:/app
+      - ${DATA_ROOT}/torrents/music:/data/downloads
+      - ${DATA_ROOT}/torrents/incomplete:/data/incomplete
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------
+  # Indexers / *arr apps
+  # ------------------------------------------------------------------
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/prowlarr:/config
+    ports:
+      - "9696:9696"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/sonarr:/config
+      - ${DATA_ROOT}:/data
+    ports:
+      - "8989:8989"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/radarr:/config
+      - ${DATA_ROOT}:/data
+    ports:
+      - "7878:7878"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  lidarr:
+    image: lscr.io/linuxserver/lidarr:latest
+    container_name: lidarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/lidarr:/config
+      - ${DATA_ROOT}:/data
+    ports:
+      - "8686:8686"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/bazarr:/config
+      - ${DATA_ROOT}:/data
+    ports:
+      - "6767:6767"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  # ------------------------------------------------------------------
+  # Media server + request front-ends
+  # ------------------------------------------------------------------
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    container_name: jellyfin
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${CONFIG_ROOT}/jellyfin:/config
+      - ${DATA_ROOT}/media:/data/media
+    ports:
+      - "8096:8096"
+      # - "8920:8920"       # optional HTTPS
+      # - "7359:7359/udp"   # optional network discovery
+      # - "1900:1900/udp"   # optional DLNA
+    restart: unless-stopped
+    networks:
+      - media_network
+    # Uncomment for Intel/AMD hardware transcoding:
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    container_name: jellyseerr
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+      - LOG_LEVEL=info
+    volumes:
+      - ${CONFIG_ROOT}/jellyseerr:/app/config
+    ports:
+      - "5055:5055"
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - jellyfin
+
+  aurral:
+    image: ghcr.io/lklynet/aurral:latest
+    container_name: aurral
+    environment:
+      - PORT=3001
+      - LIDARR_URL=http://lidarr:8686
+      - LIDARR_API_KEY=${LIDARR_API_KEY}
+      - LASTFM_API_KEY=${LASTFM_API_KEY}
+    volumes:
+      - ${CONFIG_ROOT}/aurral:/app/backend/data
+      - ${DATA_ROOT}/torrents/music:/app/downloads
+    ports:
+      - "3001:3001"
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - lidarr
+
+  # ------------------------------------------------------------------
+  # Dashboard / management
+  # ------------------------------------------------------------------
+  homarr:
+    image: ghcr.io/homarr-labs/homarr:latest
+    container_name: homarr
+    environment:
+      - SECRET_ENCRYPTION_KEY=${HOMARR_SECRET_ENCRYPTION_KEY}
+    volumes:
+      - ${CONFIG_ROOT}/homarr:/appdata
+      # Optional, only if you want Homarr's Docker integration widget:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "7575:7575"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    command: -H unix:///var/run/docker.sock
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    ports:
+      - "9000:9000"
+      - "9443:9443"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  # ------------------------------------------------------------------
+  # Networking / DNS
+  # ------------------------------------------------------------------
+  tailscale:
+    image: tailscale/tailscale:latest
+    container_name: tailscale
+    hostname: ${TAILSCALE_HOSTNAME:-homeserver}
+    environment:
+      - TS_AUTHKEY=${TAILSCALE_AUTHKEY}
+      - TS_STATE_DIR=/var/lib/tailscale
+      # Advertise the whole LAN as a subnet route so Tailscale devices
+      # can reach services by their normal LAN IPs. Approve the route
+      # in the Tailscale admin console after first start.
+      - TS_EXTRA_ARGS=--advertise-routes=${LOCAL_SUBNET:-192.168.1.0/24} --accept-dns=false
+      - TS_USERSPACE=false
+    volumes:
+      - ${CONFIG_ROOT}/tailscale:/var/lib/tailscale
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  adguardhome:
+    image: adguard/adguardhome:latest
+    container_name: adguardhome
+    volumes:
+      - ${CONFIG_ROOT}/adguard/work:/opt/adguardhome/work
+      - ${CONFIG_ROOT}/adguard/conf:/opt/adguardhome/conf
+    ports:
+      - "53:53/tcp"
+      - "53:53/udp"
+      - "3000:3000/tcp"   # first-run setup wizard
+      - "80:80/tcp"       # web UI after setup (reassign if in use)
+      - "443:443/tcp"
+      - "853:853/tcp"     # DNS-over-TLS
+      - "784:784/udp"     # DNS-over-QUIC
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  # ------------------------------------------------------------------
+  # Auto-updates for every container above
+  # ------------------------------------------------------------------
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - WATCHTOWER_CLEANUP=true               # remove old images after updating
+      - WATCHTOWER_SCHEDULE=${WATCHTOWER_SCHEDULE:-0 0 4 * * *}   # daily at 04:00
+      - WATCHTOWER_ROLLING_RESTART=true        # update/restart one container at a time
+      - WATCHTOWER_INCLUDE_STOPPED=true
+      # - WATCHTOWER_NOTIFICATION_URL=          # optional, e.g. a Shoutrrr URL for Discord/Telegram/etc.
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    networks:
+      - media_network
