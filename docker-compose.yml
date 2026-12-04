@@ -1,50 +1,58 @@
 ########################################################################
-# Media / homelab stack (NO VPN)
+# Self-hosted media & homelab stack (modular, NO VPN)
 #
-# HARDLINK LAYOUT
-# ----------------
-# Sonarr, Radarr, Bazarr, qBittorrent, and Jellyfin mount DATA_ROOT
-# (/hdd, the 1TB drive) to /data for movies + tv. Lidarr, slskd, soularr,
-# and Navidrome mount MUSIC_ROOT (/hdd2, a 500GB drive) for music.
-# Each pair (download client + *arr app) shares the SAME top-level
-# folder to the SAME internal path, so "import" is an atomic hardlink
-# instead of a copy. Hardlinks cannot cross filesystems, so movies/tv
-# stay entirely on DATA_ROOT and music stays entirely on MUSIC_ROOT.
+# MODULES / PROFILES
+# ------------------
+# These core services always start:
+#   qBittorrent, Prowlarr, Sonarr, Radarr, Bazarr, Jellyfin, Jellyseerr
 #
-# DATA_ROOT=/hdd (1TB — movies + tv)
-# /hdd/
-#   torrents/
-#     movies/
-#     tv/
-#     incomplete/          <- qBittorrent's incomplete-downloads dir
-#   media/
-#     movies/               <- Radarr root folder, subtitles land here too
-#     tv/                   <- Sonarr root folder, subtitles land here too
+# Optional modules are opt-in through Docker Compose profiles:
+#   music        Lidarr, slskd, Soularr, Navidrome, Aurral
+#   photos       Immich server + machine learning + Valkey + Postgres
+#   files        Nextcloud
+#   passwords    Vaultwarden
+#   ops          Glances, Homarr, Portainer
+#   updates      Watchtower
+#   networking   Tailscale
 #
-# MUSIC_ROOT=/hdd2 (500GB — music)
-# /hdd2/
-#   torrents/
-#     music/
-#     incomplete/
-#   media/
-#     music/                <- Lidarr root folder
+# Start only what you need, for example:
+#   docker compose up -d
+#   docker compose --profile music --profile photos up -d
+#   COMPOSE_PROFILES=music,photos docker compose up -d
 #
-# A third drive (/hdd3, 500GB) is mounted and reserved for a future
-# self-hosted photos/drive project (Immich / Nextcloud), not yet wired
-# into this compose file.
+# STORAGE / HARDLINKS
+# -------------------
+# The stack uses three configurable roots (see env.example):
+#   DATA_ROOT    movies + TV  -> qBittorrent, Sonarr, Radarr, Bazarr,
+#                               Jellyfin
+#   MUSIC_ROOT   music        -> Lidarr, slskd, Soularr, Navidrome,
+#                               Aurral
+#   CONFIG_ROOT  app configs, databases and other small stateful files
 #
-# Keep torrents/ and media/ on the SAME filesystem/mount within each
-# root — hardlinks cannot cross filesystems. App configs (small,
-# latency-sensitive) stay on CONFIG_ROOT, which defaults to the system
-# disk — see .env.example. If you'd rather keep configs on a data disk
-# too, just point CONFIG_ROOT there instead.
+# DATA_ROOT and MUSIC_ROOT may live on the same disk or on separate
+# disks. For atomic imports (hardlinks instead of copies), the download
+# client and its *arr app must see the same filesystem at the same path.
+# A conventional layout for each root is:
+#   <ROOT>/torrents/movies/
+#   <ROOT>/torrents/tv/
+#   <ROOT>/torrents/music/
+#   <ROOT>/torrents/incomplete/
+#   <ROOT>/media/movies/
+#   <ROOT>/media/tv/
+#   <ROOT>/media/music/
+#
+# Photos, files and passwords each have their own storage variables:
+#   UPLOAD_LOCATION, DB_DATA_LOCATION  -> Immich
+#   NEXTCLOUD_ROOT                     -> Nextcloud
+#   VAULTWARDEN_ROOT                   -> Vaultwarden
+#
+# See README.md for examples and step-by-step setup.
 #
 # NOTE ON VPN: this variant has NO Gluetun/VPN container. qBittorrent
 # and slskd connect to the internet directly through the Docker bridge
 # network, same as every other service here. Your torrent/Soulseek
-# traffic (and your real IP) is visible to peers and to your ISP. If
-# you want that traffic tunneled, use the VPN version of this compose
-# file instead.
+# traffic (and your real IP) is visible to peers and to your ISP. Add a
+# VPN container or tunnel if that matters to you.
 ########################################################################
 
 networks:
@@ -82,6 +90,7 @@ services:
   slskd:
     image: slskd/slskd:latest
     container_name: slskd
+    profiles: ["music"]
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -107,6 +116,7 @@ services:
   soularr:
     image: mrusse08/soularr:latest
     container_name: soularr
+    profiles: ["music"]
     hostname: soularr
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
@@ -179,6 +189,7 @@ services:
   lidarr:
     image: lscr.io/linuxserver/lidarr:latest
     container_name: lidarr
+    profiles: ["music"]
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -237,6 +248,7 @@ services:
   navidrome:
     image: deluan/navidrome:latest
     container_name: navidrome
+    profiles: ["music"]
     environment:
       - ND_LOGLEVEL=info
       - ND_SESSIONTIMEOUT=24h
@@ -277,6 +289,7 @@ services:
   aurral:
     image: ghcr.io/lklynet/aurral:2.10.0
     container_name: aurral
+    profiles: ["music"]
     labels:
       - com.centurylinklabs.watchtower.enable=false
     environment:
@@ -304,6 +317,7 @@ services:
   glances:
     image: nicolargo/glances:latest
     container_name: glances
+    profiles: ["ops"]
     pid: host
     environment:
       - TZ=${TZ:-Etc/UTC}
@@ -323,6 +337,7 @@ services:
   homarr:
     image: ghcr.io/homarr-labs/homarr:latest
     container_name: homarr
+    profiles: ["ops"]
     environment:
       - SECRET_ENCRYPTION_KEY=${HOMARR_SECRET_ENCRYPTION_KEY}
     volumes:
@@ -338,6 +353,7 @@ services:
   portainer:
     image: portainer/portainer-ce:latest
     container_name: portainer
+    profiles: ["ops"]
     command: -H unix:///var/run/docker.sock
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -355,6 +371,7 @@ services:
   tailscale:
     image: tailscale/tailscale:latest
     container_name: tailscale
+    profiles: ["networking"]
     hostname: ${TAILSCALE_HOSTNAME:-homeserver}
     network_mode: host
     environment:
@@ -376,6 +393,7 @@ services:
   watchtower:
     image: nickfedor/watchtower:latest
     container_name: watchtower
+    profiles: ["updates"]
     environment:
       - DOCKER_API_VERSION=1.55
       - TZ=${TZ:-Etc/UTC}
@@ -395,6 +413,7 @@ services:
   # ------------------------------------------------------------------
   immich-server:
     container_name: immich_server
+    profiles: ["photos"]
     image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
     volumes:
       - ${UPLOAD_LOCATION}:/data
@@ -418,6 +437,7 @@ services:
 
   immich-machine-learning:
     container_name: immich_machine_learning
+    profiles: ["photos"]
     image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}
     volumes:
       - model-cache:/cache
@@ -429,6 +449,7 @@ services:
 
   redis:
     container_name: immich_redis
+    profiles: ["photos"]
     image: docker.io/valkey/valkey:9
     restart: always
     networks:
@@ -438,6 +459,7 @@ services:
 
   database:
     container_name: immich_postgres
+    profiles: ["photos"]
     image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
     environment:
       - POSTGRES_PASSWORD=${DB_PASSWORD}
@@ -459,6 +481,7 @@ services:
   nextcloud:
     image: nextcloud:latest
     container_name: nextcloud
+    profiles: ["files"]
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -477,6 +500,7 @@ services:
   vaultwarden:
     image: vaultwarden/server:latest
     container_name: vaultwarden
+    profiles: ["passwords"]
     environment:
       - DOMAIN=${VAULTWARDEN_DOMAIN}
       - WEBSOCKET_ENABLED=true
