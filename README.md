@@ -15,14 +15,14 @@ A **modular Docker Compose stack** for media, photos, files, passwords and monit
 
 ## ✨ Why this stack is modular
 
-Nothing is hard-coded to a particular machine or disk layout. The stack is split into a small always-on **core** and optional **modules** enabled with [Docker Compose profiles](https://docs.docker.com/compose/profiles/).
+Paths, credentials and module selection are not hard-coded to a particular machine or disk layout. The stack is split into a small always-on **core** and optional **modules** enabled with [Docker Compose profiles](https://docs.docker.com/compose/profiles/).
 
 - Want just movies and TV? Run the core.
 - Want music too? Add `--profile music`.
 - Need photos, files or a password vault? Add those profiles.
 - Don't want automatic updates or remote access? Leave those modules off.
 
-All modules share one Docker network and use environment variables for every path and secret. You decide where data lives.
+Most services share one Docker bridge network, while Tailscale uses host networking so it can expose the host to your tailnet. Every path and secret is configurable through environment variables, so you decide where data lives.
 
 > [!WARNING]
 > This variant has **no VPN container**. qBittorrent and slskd connect directly to the internet, so torrent/Soulseek traffic and your public IP are visible to peers and your ISP. Add a VPN tunnel if that matters to you.
@@ -41,7 +41,7 @@ All modules share one Docker network and use environment variables for every pat
 | **Photos** | `photos` | Immich server, Immich machine learning, Valkey, Postgres | `UPLOAD_LOCATION`, `DB_DATA_LOCATION` |
 | **Files** | `files` | Nextcloud | `NEXTCLOUD_ROOT` |
 | **Passwords** | `passwords` | Vaultwarden | `VAULTWARDEN_ROOT` |
-| **Operations** | `ops` | Glances, Homarr, Portainer | `CONFIG_ROOT` |
+| **Operations** | `ops` | Glances, Homarr, Portainer | `CONFIG_ROOT`, named volumes |
 | **Auto-updates** | `updates` | Watchtower | — |
 | **Remote access** | `networking` | Tailscale | `CONFIG_ROOT` |
 
@@ -77,7 +77,7 @@ Foundation pieces:
 
 | Component | Short explanation |
 |---|---|
-| **`media_network`** | One Docker bridge network; containers reach each other by service name. |
+| **`media_network`** | Shared Docker bridge network; most containers reach each other by service name. |
 | **`portainer_data`** | Named volume that persists Portainer's own configuration. |
 | **`model-cache`** | Named volume that caches downloaded Immich machine-learning models. |
 
@@ -144,7 +144,7 @@ openssl rand -hex 32
 
 ### 3. Choose where data lives
 
-You are not locked into any drive layout. Pick one of these patterns, or invent your own:
+You are not locked into any drive layout. Choose one of these patterns, or adapt them to your environment:
 
 <details open>
 <summary><strong>One disk — simplest</strong></summary>
@@ -185,19 +185,19 @@ CONFIG_ROOT=/srv
 └── media/music/
 ```
 
-Each download client and its *arr app stay within the same filesystem.
+Each download client and its *arr app stays within the same filesystem.
 </details>
 
 <details>
-<summary><strong>SSD for configs, HDDs for media</strong></summary>
+<summary><strong>SSD for configs, bulk storage for media</strong></summary>
 
 ```dotenv
-DATA_ROOT=/mnt/hdd/media
-MUSIC_ROOT=/mnt/hdd/music
+DATA_ROOT=/mnt/bulk/media
+MUSIC_ROOT=/mnt/bulk/music
 CONFIG_ROOT=/opt/homelab/config
 ```
 
-Keep app databases on the SSD for responsiveness, bulk media on spinning disks.
+Keep app databases on the SSD for responsiveness and bulk media on larger disks.
 </details>
 
 > [!IMPORTANT]
@@ -229,8 +229,11 @@ sudo mkdir -p /mnt/music/media/music
 sudo mkdir -p /mnt/photos/immich/library /srv/immich-postgres
 sudo mkdir -p /mnt/files/nextcloud /mnt/vault/vaultwarden
 
-# Match PUID/PGID from .env
-sudo chown -R 1000:1000 /mnt/media /mnt/music /mnt/photos /mnt/files /mnt/vault /srv
+# Match PUID/PGID from .env (only for directories dedicated to this stack)
+sudo chown -R 1000:1000 /mnt/media /mnt/music /mnt/photos /mnt/vault /srv
+
+# Nextcloud's official image runs as www-data (UID 33)
+sudo chown -R 33:33 /mnt/files
 ```
 
 Confirm hardlink compatibility:
@@ -292,7 +295,7 @@ docker compose ps
 
 Services: **qBittorrent → Prowlarr → Sonarr/Radarr → Bazarr → Jellyfin → Jellyseerr**
 
-The *arr apps and qBittorrent all see `DATA_ROOT` as `/data`. Jellyfin sees `${DATA_ROOT}/media` as `/data/media`.
+qBittorrent, Sonarr, Radarr and Bazarr see `DATA_ROOT` as `/data`. Jellyfin sees `${DATA_ROOT}/media` as `/data/media`, plus the music library read-only under `/data/media/music`.
 
 1. **qBittorrent** — open `:8080`. Get the temporary password:
    ```bash
@@ -312,7 +315,7 @@ The *arr apps and qBittorrent all see `DATA_ROOT` as `/data`. Jellyfin sees `${D
 
 Services: **Lidarr, slskd, Soularr, Navidrome, Aurral**
 
-These all see `MUSIC_ROOT` as `/data`. Navidrome mounts `${MUSIC_ROOT}/media/music` read-only as `/music`.
+Lidarr and Aurral mount `MUSIC_ROOT` at `/data`. slskd mounts the music download folders plus the library read-only, and Navidrome mounts `${MUSIC_ROOT}/media/music` read-only as `/music`.
 
 1. Set in `.env`:
    ```dotenv
@@ -324,7 +327,7 @@ These all see `MUSIC_ROOT` as `/data`. Navidrome mounts `${MUSIC_ROOT}/media/mus
    ```
 2. **Lidarr** (`:8686`) — root folder `/data/media/music`; add slskd as a download client.
 3. **slskd** (`:5030`) — log in with your Soulseek account. It shares `${MUSIC_ROOT}/media/music` read-only and downloads to `${MUSIC_ROOT}/torrents/music`.
-4. **Soularr** (`:8265`) — configure Lidarr + slskd connection details in `/srv/soularr`.
+4. **Soularr** (`:8265`) — configure Lidarr + slskd connection details in the Soularr folder under `CONFIG_ROOT`. The web UI has no authentication and can reveal API keys, so keep it on your LAN/tailnet and never expose it publicly.
 5. **Navidrome** (`:4533`) — create the admin account on first launch; it scans `/music`.
 6. **Aurral** (`:3001`) — uses the Lidarr and Last.fm keys; it is pinned to `2.10.0` and excluded from Watchtower.
 
@@ -353,7 +356,10 @@ Service: **Nextcloud**
 2. Start the profile and open `:8443`.
 3. Create the admin account during setup.
 
-This is the single-container Nextcloud image (SQLite-backed). For multi-user or larger deployments, consider adding a dedicated database and Redis following the [Nextcloud Docker docs](https://docs.nextcloud.com/server/latest/admin_manual/installation/docker/).
+This is the single-container Nextcloud image (SQLite-backed). The official image runs as `www-data` (UID 33), not as `PUID`/`PGID`; if the volume is not writable, run `sudo chown -R 33:33 "$NEXTCLOUD_ROOT"`. For multi-user or larger deployments, consider adding a dedicated database and Redis following the [Nextcloud Docker documentation](https://github.com/nextcloud/docker).
+
+> [!TIP]
+> Nextcloud cannot skip major versions. Pin the image to a major tag (for example `nextcloud:35`) if you want to control upgrades instead of following `latest`.
 
 ### Passwords (`--profile passwords`)
 
@@ -383,10 +389,11 @@ All three are administrative interfaces. Do not expose them directly to the inte
 
 - Aurral is pinned and labelled to opt out.
 - Immich may need manual upgrades for database migrations.
-- Manual update instead:
+- Most images track `latest`. Pin explicit tags in `docker-compose.yml` if you need reproducible upgrades.
+- Manual update instead (include the same profiles you use):
   ```bash
-  docker compose pull
-  docker compose up -d
+  docker compose --profile music --profile photos pull
+  docker compose --profile music --profile photos up -d
   docker image prune -f
   ```
 
@@ -412,7 +419,7 @@ This configuration does **not** advertise a subnet route. Add that yourself if y
 | `DATA_ROOT` | core | Movies/TV downloads + library |
 | `MUSIC_ROOT` | music | Music downloads + library |
 | `CONFIG_ROOT` | all | App configs and databases |
-| `PUID`, `PGID` | core, music, ops, files | File ownership |
+| `PUID`, `PGID` | most services | File ownership |
 | `TZ` | most | Container timezone |
 | `SOULSEEK_USERNAME`, `SOULSEEK_PASSWORD` | music | Soulseek account |
 | `SLSKD_API_KEY` | music | slskd API authentication |
@@ -435,7 +442,7 @@ This configuration does **not** advertise a subnet route. Add that yourself if y
 ## 🧰 Common commands
 
 ```bash
-# Core only
+# Core only (no profiles enabled)
 docker compose up -d
 
 # Core + music + auto-updates
@@ -444,8 +451,17 @@ docker compose --profile music --profile updates up -d
 # Enable modules permanently for this shell
 export COMPOSE_PROFILES=music,photos,updates
 
-# Stop and remove a module's containers
-docker compose --profile music down
+# Stop only the music services (core keeps running)
+docker compose --profile music stop lidarr slskd soularr navidrome aurral
+
+# Remove only the music containers
+docker compose --profile music rm -sf lidarr slskd soularr navidrome aurral
+
+# Stop and remove everything you started (include every enabled profile)
+docker compose \
+  --profile music --profile photos --profile files \
+  --profile passwords --profile ops --profile updates \
+  --profile networking down
 
 # Status, logs, validation
 docker compose ps
@@ -453,7 +469,7 @@ docker compose logs -f --tail=100 <service>
 docker compose config
 ```
 
-> If you disable a profile, stop its containers with the same `--profile` flag so Compose removes them cleanly.
+> `docker compose down` only covers the core plus the profiles active on that command. To stop or remove a single module, name its services explicitly as shown above; to tear down the whole stack, include every profile you enabled.
 
 ---
 
@@ -461,8 +477,8 @@ docker compose config
 
 - **No VPN for downloads.** Add a VPN container/tunnel if your torrent or Soulseek traffic must be hidden.
 - **All published ports bind to `0.0.0.0`.** On an untrusted network, bind them to `127.0.0.1` and use a reverse proxy, or firewall them to LAN/VPN only.
-- **Never expose Portainer, qBittorrent or the *arr apps directly.** They are admin interfaces.
-- **Vaultwarden requires HTTPS.** Terminate TLS with [Caddy](https://caddyserver.com/docs/) or [Traefik](https://doc.traefik.io/traefik/).
+- **Never expose Portainer, qBittorrent, Soularr or the *arr apps directly.** They are admin interfaces or lack authentication.
+- **Vaultwarden requires HTTPS.** Use Tailscale HTTPS (`tailscale serve`) or terminate TLS with [Caddy](https://caddyserver.com/docs/) / [Traefik](https://doc.traefik.io/traefik/).
 - **Tailscale is optional** but strongly recommended over opening router ports.
 - **Keep `.env` private.** It is ignored by Git; never force-add it.
 
@@ -507,6 +523,8 @@ Set `PUID`/`PGID` to the owner of your data and fix ownership:
 id
 sudo chown -R <uid>:<gid> /your/data /your/config
 ```
+
+Nextcloud is the exception: its official image runs as `www-data` (UID 33), so use `sudo chown -R 33:33 "$NEXTCLOUD_ROOT"` for that module.
 </details>
 
 <details>
@@ -542,6 +560,16 @@ docker compose --profile photos logs immich-server
 </details>
 
 <details>
+<summary><strong>Watchtower reports an API version error</strong></summary>
+
+`DOCKER_API_VERSION=1.55` is pinned in `docker-compose.yml` for hosts that need it. If your Docker daemon uses a different API version, adjust or remove that variable, then recreate the container:
+
+```bash
+docker compose --profile updates up -d watchtower
+```
+</details>
+
+<details>
 <summary><strong>Tailscale does not connect</strong></summary>
 
 The container needs `/dev/net/tun` and `NET_ADMIN`/`NET_RAW` (already configured). Verify the auth key is valid:
@@ -568,13 +596,13 @@ docker compose --profile networking logs tailscale
 - [Radarr](https://radarr.video/) · [LinuxServer.io image](https://docs.linuxserver.io/images/docker-radarr/)
 - [Bazarr](https://github.com/morpheus65535/bazarr) · [LinuxServer.io image](https://docs.linuxserver.io/images/docker-bazarr/)
 - [Jellyfin](https://jellyfin.org/docs/) · [LinuxServer.io image](https://docs.linuxserver.io/images/docker-jellyfin/)
-- [Jellyseerr](https://docs.jellyseerr.dev/) · [GitHub](https://github.com/fallenbagel/jellyseerr)
+- [Jellyseerr](https://docs.seerr.dev/) · [GitHub](https://github.com/fallenbagel/jellyseerr)
 
 ### Music
 
 - [Lidarr](https://lidarr.audio/) · [LinuxServer.io image](https://docs.linuxserver.io/images/docker-lidarr/)
 - [slskd](https://slskd.org/) · [GitHub](https://github.com/slskd/slskd)
-- [Soularr](https://github.com/mrusse08/soularr)
+- [Soularr](https://github.com/mrusse/soularr)
 - [Soulseek](https://www.slsknet.org/)
 - [Navidrome](https://www.navidrome.org/docs/)
 - [Aurral](https://github.com/lklynet/aurral)
@@ -582,8 +610,8 @@ docker compose --profile networking logs tailscale
 
 ### Photos, files & passwords
 
-- [Immich](https://immich.app/docs/) · [Releases](https://github.com/immich-app/immich/releases)
-- [Nextcloud](https://docs.nextcloud.com/) · [Docker guide](https://docs.nextcloud.com/server/latest/admin_manual/installation/docker/)
+- [Immich](https://docs.immich.app/) · [Releases](https://github.com/immich-app/immich/releases)
+- [Nextcloud](https://docs.nextcloud.com/) · [Docker image](https://github.com/nextcloud/docker)
 - [Vaultwarden](https://github.com/dani-garcia/vaultwarden/wiki)
 
 ### Operations
@@ -591,7 +619,7 @@ docker compose --profile networking logs tailscale
 - [Glances](https://glances.readthedocs.io/)
 - [Homarr](https://homarr.dev/docs/)
 - [Portainer](https://docs.portainer.io/)
-- [Watchtower (nickfedor fork)](https://github.com/nickfedor/watchtower)
+- [Watchtower (maintained fork)](https://github.com/nicholas-fedor/watchtower)
 - [Tailscale](https://tailscale.com/kb/)
 - [Caddy](https://caddyserver.com/docs/) · [Traefik](https://doc.traefik.io/traefik/)
 
@@ -599,6 +627,6 @@ docker compose --profile networking logs tailscale
 
 <div align="center">
 
-Pick your modules, point the paths at your disks, and go. 🐳
+Choose your modules, configure the paths, and start the stack. 🐳
 
 </div>

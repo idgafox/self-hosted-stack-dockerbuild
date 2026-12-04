@@ -122,6 +122,8 @@ services:
     environment:
       - TZ=${TZ:-Etc/UTC}
       - SCRIPT_INTERVAL=300
+      - WEBUI_ENABLED=true
+      - WEBUI_PORT=8265
     ports:
       - "8265:8265"
     volumes:
@@ -395,11 +397,13 @@ services:
     container_name: watchtower
     profiles: ["updates"]
     environment:
+      # Pinned for hosts whose Docker daemon negotiates an API version
+      # the image does not support. Adjust or remove for your Docker.
       - DOCKER_API_VERSION=1.55
       - TZ=${TZ:-Etc/UTC}
       - WATCHTOWER_CLEANUP=true               # remove old images after updating
       - WATCHTOWER_SCHEDULE=${WATCHTOWER_SCHEDULE:-0 0 4 * * *}   # daily at 04:00
-      - WATCHTOWER_ROLLING_RESTART=false        # update/restart one container at a time
+      - WATCHTOWER_ROLLING_RESTART=false        # restart all updated containers together
       - WATCHTOWER_INCLUDE_STOPPED=true
       # - WATCHTOWER_NOTIFICATION_URL=          # optional, e.g. a Shoutrrr URL for Discord/Telegram/etc.
     volumes:
@@ -483,8 +487,7 @@ services:
     container_name: nextcloud
     profiles: ["files"]
     environment:
-      - PUID=${PUID:-1000}
-      - PGID=${PGID:-1000}
+      # The official image runs as www-data (UID 33), not PUID/PGID.
       - TZ=${TZ:-Etc/UTC}
     volumes:
       - ${NEXTCLOUD_ROOT}/data:/var/www/html
