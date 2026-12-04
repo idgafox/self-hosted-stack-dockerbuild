@@ -3,33 +3,41 @@
 #
 # HARDLINK LAYOUT
 # ----------------
-# Sonarr, Radarr, Lidarr, Bazarr, qBittorrent, slskd and Jellyfin all
-# mount the SAME top-level folder (${DATA_ROOT}) to the SAME internal
-# path (/data) in every container. That is what makes hardlinking
-# possible: the download client and the *arr apps see identical paths,
-# so "import" is an atomic hardlink instead of a copy.
+# Sonarr, Radarr, Bazarr, qBittorrent, and Jellyfin mount DATA_ROOT
+# (/hdd, the 1TB drive) to /data for movies + tv. Lidarr, slskd, soularr,
+# and Navidrome mount MUSIC_ROOT (/hdd2, a 500GB drive) for music.
+# Each pair (download client + *arr app) shares the SAME top-level
+# folder to the SAME internal path, so "import" is an atomic hardlink
+# instead of a copy. Hardlinks cannot cross filesystems, so movies/tv
+# stay entirely on DATA_ROOT and music stays entirely on MUSIC_ROOT.
 #
-# In this setup DATA_ROOT=/hdd — your hard drive, mounted at the root
-# as /hdd. ALL bulk data (torrents, movies, tv, music, and the
-# subtitles Bazarr saves alongside each video) lives there:
-#
+# DATA_ROOT=/hdd (1TB — movies + tv)
 # /hdd/
 #   torrents/
 #     movies/
 #     tv/
-#     music/
 #     incomplete/          <- qBittorrent's incomplete-downloads dir
 #   media/
 #     movies/               <- Radarr root folder, subtitles land here too
 #     tv/                   <- Sonarr root folder, subtitles land here too
+#
+# MUSIC_ROOT=/hdd2 (500GB — music)
+# /hdd2/
+#   torrents/
+#     music/
+#     incomplete/
+#   media/
 #     music/                <- Lidarr root folder
 #
-# Keep torrents/ and media/ on the SAME filesystem/mount — hardlinks
-# cannot cross filesystems, and both live under /hdd here so that's
-# satisfied automatically. App configs (small, latency-sensitive) stay
-# on CONFIG_ROOT, which defaults to the system disk — see .env.example.
-# If you'd rather keep configs on /hdd too, just point CONFIG_ROOT there
-# instead.
+# A third drive (/hdd3, 500GB) is mounted and reserved for a future
+# self-hosted photos/drive project (Immich / Nextcloud), not yet wired
+# into this compose file.
+#
+# Keep torrents/ and media/ on the SAME filesystem/mount within each
+# root — hardlinks cannot cross filesystems. App configs (small,
+# latency-sensitive) stay on CONFIG_ROOT, which defaults to the system
+# disk — see .env.example. If you'd rather keep configs on a data disk
+# too, just point CONFIG_ROOT there instead.
 #
 # NOTE ON VPN: this variant has NO Gluetun/VPN container. qBittorrent
 # and slskd connect to the internet directly through the Docker bridge
@@ -45,6 +53,7 @@ networks:
 
 volumes:
   portainer_data:
+  model-cache:
 
 services:
 
@@ -80,16 +89,40 @@ services:
       - SLSKD_REMOTE_CONFIGURATION=true
       - SLSKD_SLSK_USERNAME=${SOULSEEK_USERNAME}
       - SLSKD_SLSK_PASSWORD=${SOULSEEK_PASSWORD}
+      - SLSKD_API_KEY=${SLSKD_API_KEY}
+      - SLSKD_SHARED_DIR=/shared/music
     volumes:
       - ${CONFIG_ROOT}/slskd:/app
-      - ${DATA_ROOT}/torrents/music:/data/downloads
-      - ${DATA_ROOT}/torrents/incomplete:/data/incomplete
+      - ${MUSIC_ROOT}/torrents/music:/data/downloads
+      - ${MUSIC_ROOT}/torrents/incomplete:/data/incomplete
+      - ${MUSIC_ROOT}/media/music:/shared/music:ro
     ports:
       - "5030:5030"        # slskd web UI
       - "5031:5031"        # slskd Soulseek listen port
+      - "50300:50300"      # slskd P2P port
     restart: unless-stopped
     networks:
       - media_network
+
+  soularr:
+    image: mrusse08/soularr:latest
+    container_name: soularr
+    hostname: soularr
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - SCRIPT_INTERVAL=300
+    ports:
+      - "8265:8265"
+    volumes:
+      - ${MUSIC_ROOT}/torrents/music:/downloads
+      - ${CONFIG_ROOT}/soularr:/data
+    restart: unless-stopped
+    networks:
+      - media_network
+    depends_on:
+      - lidarr
+      - slskd
 
   # ------------------------------------------------------------------
   # Indexers / *arr apps
@@ -97,6 +130,8 @@ services:
   prowlarr:
     image: lscr.io/linuxserver/prowlarr:latest
     container_name: prowlarr
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
     environment:
       - PUID=${PUID:-1000}
       - PGID=${PGID:-1000}
@@ -150,7 +185,7 @@ services:
       - TZ=${TZ:-Etc/UTC}
     volumes:
       - ${CONFIG_ROOT}/lidarr:/config
-      - ${DATA_ROOT}:/data
+      - ${MUSIC_ROOT}:/data
     ports:
       - "8686:8686"
     restart: unless-stopped
@@ -186,6 +221,7 @@ services:
     volumes:
       - ${CONFIG_ROOT}/jellyfin:/config
       - ${DATA_ROOT}/media:/data/media
+      - ${MUSIC_ROOT}/media/music:/data/media/music
     ports:
       - "8096:8096"
       # - "8920:8920"       # optional HTTPS
@@ -197,6 +233,28 @@ services:
     # Uncomment for Intel/AMD hardware transcoding:
     # devices:
     #   - /dev/dri:/dev/dri
+
+  navidrome:
+    image: deluan/navidrome:latest
+    container_name: navidrome
+    environment:
+      - ND_LOGLEVEL=info
+      - ND_SESSIONTIMEOUT=24h
+      - ND_MUSICFOLDER=/music
+      - ND_LASTFM_APIKEY=${ND_LASTFM_APIKEY}
+      - ND_LASTFM_SECRET=${ND_LASTFM_SECRET}
+      - ND_SCANNER_PURGEMISSING=always
+      - ND_RATELIMIT_REQUESTS=0
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ${CONFIG_ROOT}/navidrome:/data
+      - ${MUSIC_ROOT}/media/music:/music:ro
+      - ${MUSIC_ROOT}/torrents/music:/data/downloads
+    ports:
+      - "4533:4533"
+    restart: unless-stopped
+    networks:
+      - media_network
 
   jellyseerr:
     image: fallenbagel/jellyseerr:latest
@@ -217,16 +275,21 @@ services:
       - jellyfin
 
   aurral:
-    image: ghcr.io/lklynet/aurral:latest
+    image: ghcr.io/lklynet/aurral:2.10.0
     container_name: aurral
+    labels:
+      - com.centurylinklabs.watchtower.enable=false
     environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
       - PORT=3001
       - LIDARR_URL=http://lidarr:8686
       - LIDARR_API_KEY=${LIDARR_API_KEY}
       - LASTFM_API_KEY=${LASTFM_API_KEY}
     volumes:
-      - ${CONFIG_ROOT}/aurral:/app/backend/data
-      - ${DATA_ROOT}/torrents/music:/app/downloads
+      - ${CONFIG_ROOT}/aurral:/config
+      - ${MUSIC_ROOT}:/data
+      - ${MUSIC_ROOT}/torrents/music:/data/downloads
     ports:
       - "3001:3001"
     restart: unless-stopped
@@ -234,6 +297,25 @@ services:
       - media_network
     depends_on:
       - lidarr
+
+  # ------------------------------------------------------------------
+  # System monitoring
+  # ------------------------------------------------------------------
+  glances:
+    image: nicolargo/glances:latest
+    container_name: glances
+    pid: host
+    environment:
+      - TZ=${TZ:-Etc/UTC}
+      - GLANCES_OPT=-w
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    ports:
+      - "61208:61208"
+    restart: unless-stopped
+    networks:
+      - media_network
+
 
   # ------------------------------------------------------------------
   # Dashboard / management
@@ -274,13 +356,11 @@ services:
     image: tailscale/tailscale:latest
     container_name: tailscale
     hostname: ${TAILSCALE_HOSTNAME:-homeserver}
+    network_mode: host
     environment:
       - TS_AUTHKEY=${TAILSCALE_AUTHKEY}
       - TS_STATE_DIR=/var/lib/tailscale
-      # Advertise the whole LAN as a subnet route so Tailscale devices
-      # can reach services by their normal LAN IPs. Approve the route
-      # in the Tailscale admin console after first start.
-      - TS_EXTRA_ARGS=--advertise-routes=${LOCAL_SUBNET:-192.168.1.0/24} --accept-dns=false
+      - TS_EXTRA_ARGS=--accept-dns=false --reset
       - TS_USERSPACE=false
     volumes:
       - ${CONFIG_ROOT}/tailscale:/var/lib/tailscale
@@ -289,38 +369,19 @@ services:
       - NET_ADMIN
       - NET_RAW
     restart: unless-stopped
-    networks:
-      - media_network
-
-  adguardhome:
-    image: adguard/adguardhome:latest
-    container_name: adguardhome
-    volumes:
-      - ${CONFIG_ROOT}/adguard/work:/opt/adguardhome/work
-      - ${CONFIG_ROOT}/adguard/conf:/opt/adguardhome/conf
-    ports:
-      - "53:53/tcp"
-      - "53:53/udp"
-      - "3000:3000/tcp"   # first-run setup wizard
-      - "80:80/tcp"       # web UI after setup (reassign if in use)
-      - "443:443/tcp"
-      - "853:853/tcp"     # DNS-over-TLS
-      - "784:784/udp"     # DNS-over-QUIC
-    restart: unless-stopped
-    networks:
-      - media_network
 
   # ------------------------------------------------------------------
   # Auto-updates for every container above
   # ------------------------------------------------------------------
   watchtower:
-    image: containrrr/watchtower:latest
+    image: nickfedor/watchtower:latest
     container_name: watchtower
     environment:
+      - DOCKER_API_VERSION=1.55
       - TZ=${TZ:-Etc/UTC}
       - WATCHTOWER_CLEANUP=true               # remove old images after updating
       - WATCHTOWER_SCHEDULE=${WATCHTOWER_SCHEDULE:-0 0 4 * * *}   # daily at 04:00
-      - WATCHTOWER_ROLLING_RESTART=true        # update/restart one container at a time
+      - WATCHTOWER_ROLLING_RESTART=false        # update/restart one container at a time
       - WATCHTOWER_INCLUDE_STOPPED=true
       # - WATCHTOWER_NOTIFICATION_URL=          # optional, e.g. a Shoutrrr URL for Discord/Telegram/etc.
     volumes:
@@ -328,3 +389,102 @@ services:
     restart: unless-stopped
     networks:
       - media_network
+
+  # ------------------------------------------------------------------
+  # Images
+  # ------------------------------------------------------------------
+  immich-server:
+    container_name: immich_server
+    image: ghcr.io/immich-app/immich-server:${IMMICH_VERSION:-release}
+    volumes:
+      - ${UPLOAD_LOCATION}:/data
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      - DB_HOSTNAME=database
+      - DB_USERNAME=${DB_USERNAME}
+      - DB_PASSWORD=${DB_PASSWORD}
+      - DB_DATABASE_NAME=${DB_DATABASE_NAME}
+      - REDIS_HOSTNAME=redis
+    ports:
+      - "2283:2283"
+    depends_on:
+      - redis
+      - database
+    restart: always
+    networks:
+      - media_network
+    healthcheck:
+      disable: false
+
+  immich-machine-learning:
+    container_name: immich_machine_learning
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_VERSION:-release}
+    volumes:
+      - model-cache:/cache
+    restart: always
+    networks:
+      - media_network
+    healthcheck:
+      disable: false
+
+  redis:
+    container_name: immich_redis
+    image: docker.io/valkey/valkey:9
+    restart: always
+    networks:
+      - media_network
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+
+  database:
+    container_name: immich_postgres
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0
+    environment:
+      - POSTGRES_PASSWORD=${DB_PASSWORD}
+      - POSTGRES_USER=${DB_USERNAME}
+      - POSTGRES_DB=${DB_DATABASE_NAME}
+      - POSTGRES_INITDB_ARGS=--data-checksums
+    volumes:
+      - ${DB_DATA_LOCATION}:/var/lib/postgresql/data
+    shm_size: 128mb
+    restart: always
+    networks:
+      - media_network
+    healthcheck:
+      disable: false
+
+  # ------------------------------------------------------------------
+  # Files
+  # ------------------------------------------------------------------
+  nextcloud:
+    image: nextcloud:latest
+    container_name: nextcloud
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-Etc/UTC}
+    volumes:
+      - ${NEXTCLOUD_ROOT}/data:/var/www/html
+    ports:
+      - "8443:80"
+    restart: unless-stopped
+    networks:
+      - media_network
+
+  # ------------------------------------------------------------------
+  # Passwords
+  # ------------------------------------------------------------------
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    environment:
+      - DOMAIN=${VAULTWARDEN_DOMAIN}
+      - WEBSOCKET_ENABLED=true
+    ports:
+      - "3939:80"
+    volumes:
+      - ${VAULTWARDEN_ROOT}/data:/data
+    restart: unless-stopped
+    networks:
+      - media_network
+

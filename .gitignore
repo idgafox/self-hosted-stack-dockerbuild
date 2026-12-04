@@ -1,0 +1,10 @@
+# Real secrets and local overrides — never commit these.
+.env
+.env.*
+docker-compose.override.yml
+docker-compose.override.yaml
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp
